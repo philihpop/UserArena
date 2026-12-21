@@ -1,0 +1,156 @@
+"""Zero-shot episodic (EM) and preference (PM) memory for UserArena rollouts.
+
+Working memory (WM) is UserArena's existing interaction history, so it is not
+here yet: rollout.py only sets its size to x steps.
+
+EM and PM are plain text written by the simulator itself, as two extra fields
+in the same JSON response as its action. This module only
+  1. tells the model about them (prompt text),
+  2. cuts them to their token limits (y for EM, z for PM),
+  3. stores them between steps and shows them in the next prompt.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Tuple
+
+from .prompts import OUTPUT_FORMAT_BLOCK, count_tokens
+
+
+# ---------------------------------------------------------------------------
+# Part 1. Prompt text: memory rules and the new response format
+# ---------------------------------------------------------------------------
+
+MEMORY_RULES_BLOCK = """# Memory rules
+Your context has three kinds of memory{scope}.
+- Working memory: the interaction history, which keeps your {x} most recent steps with their page states, rationales and actions; the latest {x_img} of them also include their screenshots.
+- Episodic memory records facts about what happened: items you opened, compared, added to cart or bought, items you rejected and why, and other important decisions. It does not record preferences. Keep it within {y} tokens: rewrite it as a whole, keep the facts most useful for later decisions, and drop stale details.
+- Preference memory records stable, reusable preferences: liked and disliked attributes, comparison criteria, price range and purchase intent. Update it only when there is clear evidence, such as add-to-cart, buy, or in-depth browsing of a product page. Keep it within {z} tokens.
+After choosing the action, return each of episodic and preference memory in full as it should be after this step, or null to keep it unchanged. Do not update a memory on weak evidence. Text beyond the limit is cut, oldest lines first."""
+
+MEMORY_OUTPUT_FORMAT_BLOCK = """# Response format
+Return one JSON object containing a concise first-person rationale, one structured action, and your memories after this step:
+{
+  "rationale": "<one-sentence first-person rationale>",
+  "action": { "type": "<action type>", ... },
+  "episodic_memory": "<full updated episodic memory, or null to keep it unchanged>",
+  "preference_memory": "<full updated preference memory, or null to keep it unchanged>"
+}
+The action must match one executable candidate. Output only the JSON object, with no extra text."""
+
+
+def memory_instruction(base_instruction: str, *, cross_session: bool,
+                       history_actions, history_images, em_tokens, pm_tokens) -> str:
+    """Turn UserArena's system prompt into the memory version.
+
+    The original response-format block is replaced by the memory rules plus
+    the new format with ``episodic_memory`` and ``preference_memory`` fields.
+    """
+    if OUTPUT_FORMAT_BLOCK not in base_instruction:
+        raise ValueError("Base system prompt has no recognised response-format block")
+    rules = MEMORY_RULES_BLOCK.format(
+        scope=", kept across this user's visits" if cross_session else "",
+        x=history_actions, x_img=history_images, y=em_tokens, z=pm_tokens,
+    )
+    return base_instruction.replace(
+        OUTPUT_FORMAT_BLOCK, rules + "\n\n" + MEMORY_OUTPUT_FORMAT_BLOCK, 1
+    )
+
+
+# ---------------------------------------------------------------------------
+# Part 2. Enforcing the token limit
+# ---------------------------------------------------------------------------
+
+def clip_to_budget(text: str, budget: int, tokenizer=None) -> Tuple[str, bool]:
+    """Return (text within ``budget`` tokens, whether anything was cut).
+
+    The newest content is kept: whole lines are dropped from the front first,
+    and a single line that is still too long is cut from its start.
+    """
+    text = text.strip()
+    if count_tokens(text, tokenizer) <= budget:
+        return text, False
+
+    # Drop the oldest lines first.
+    lines = [line for line in text.splitlines() if line.strip()]
+    while len(lines) > 1 and count_tokens("\n".join(lines), tokenizer) > budget:
+        lines.pop(0)
+    kept = "\n".join(lines)
+
+    # Still too long (one long line): find the latest start that fits.
+    if count_tokens(kept, tokenizer) > budget:
+        low, high = 0, len(kept)
+        while low < high:
+            middle = (low + high) // 2
+            if count_tokens(kept[middle:], tokenizer) <= budget:
+                high = middle
+            else:
+                low = middle + 1
+        if low > 0 and not kept[low - 1].isspace() and " " in kept[low:]:
+            low += kept[low:].index(" ")  # do not start in the middle of a word
+        kept = kept[low:].strip()
+    return kept, True
+
+
+# ---------------------------------------------------------------------------
+# Part 3. Storing the memories between steps
+# ---------------------------------------------------------------------------
+
+@dataclass
+class MemoryState:
+    """EM and PM of one simulated user, plus counters for later analysis."""
+
+    em_tokens: int          # y
+    pm_tokens: int          # z
+    episodic: str = ""
+    preference: str = ""
+    visit: int = 1          # recorded in traces only; not shown to the model
+    counts: dict = field(default_factory=lambda: {
+        "episodic_updates": 0, "preference_updates": 0,
+        "clipped": 0, "malformed": 0,
+    })
+
+    def block(self) -> str:
+        """Text placed in the prompt, between the user profile and the history."""
+        return "\n".join([
+            "# Memory",
+            "## Episodic memory", self.episodic or "Empty.",
+            "## Preference memory", self.preference or "Empty.",
+        ])
+
+    def commit(self, label: dict, tokenizer=None) -> dict:
+        """Save the memory fields of the model's parsed JSON response.
+
+        Call only after the action was executed. ``null`` or a missing field
+        keeps the old text; a non-string value is ignored and counted.
+        Returns what happened to each field, for the trace.
+        """
+        report = {}
+        for key, attribute, budget, counter in (
+            ("episodic_memory", "episodic", self.em_tokens, "episodic_updates"),
+            ("preference_memory", "preference", self.pm_tokens, "preference_updates"),
+        ):
+            value = label.get(key) if isinstance(label, dict) else None
+            if value is None:
+                report[key] = "unchanged"
+                continue
+            if not isinstance(value, str):
+                self.counts["malformed"] += 1
+                report[key] = "malformed"
+                continue
+            new_text, clipped = clip_to_budget(value, budget, tokenizer)
+            setattr(self, attribute, new_text)
+            self.counts[counter] += 1
+            self.counts["clipped"] += int(clipped)
+            report[key] = "clipped" if clipped else "updated"
+        return report
+
+    def snapshot(self) -> dict:
+        """Copy of the current memories, written into the trace files."""
+        return {
+            "visit": self.visit,
+            "episodic_memory": self.episodic,
+            "preference_memory": self.preference,
+            "counts": dict(self.counts),
+        }

@@ -137,6 +137,15 @@ def build_parser():
         action="store_true",
         help="Save exact prompts and ordered viewport images locally",
     )
+    run.add_argument("--memory", action="store_true",
+                     help="Add zero-shot episodic and preference memory")
+    
+    run.add_argument("--em-tokens", type=int, metavar="Y",
+                     help="Episodic memory token cap (required with --memory)")
+    
+    run.add_argument("--pm-tokens", type=int, metavar="Z",
+                     help="Preference memory token cap (required with --memory)")
+    
     rollout = commands.add_parser("rollout", help="Score saved rollout traces against logged references")
     replay = commands.add_parser("replay", help="Score saved per-state replay traces")
     for command in (run, rollout):
@@ -171,6 +180,8 @@ def _execute(args, parser):
         if not args.model_label:
             parser.error("model label must not be empty")
     if args.mode == "run":
+        if args.memory and None in (args.em_tokens, args.pm_tokens):
+            parser.error("--memory needs --em-tokens Y and --pm-tokens Z")
         if args.max_actions is None:
             args.max_actions = 42 if args.cross_session else 31
         if args.history_actions is None:
@@ -249,6 +260,9 @@ def _execute(args, parser):
             min_cohort=args.min_cohort,
             cohort_schemes=args.cohort_schemes,
             provenance=generate.provenance,
+            memory=args.memory,
+            em_tokens=args.em_tokens,
+            pm_tokens=args.pm_tokens,
         )
         print(
             f"Scored {payload['sim_episodes']} episodes; report.json saved in the output directory"

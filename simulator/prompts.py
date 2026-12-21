@@ -169,6 +169,7 @@ def build_prompt(
     allow_missing_images=False,
     system_instruction=None,
     describe_missing_image=True,
+    memory_block="",
 ):
     def text(value):
         return str(value).replace("<image>", "&lt;image&gt;")
@@ -219,10 +220,12 @@ def build_prompt(
             for i, entry in enumerate(retained)
         ]
         profile_section = text(profile) + "\n" if profile else ""
+        memory_section = text(memory_block) + "\n" if memory_block else ""
         prompt = (
             instructions
             + "\n\n"
             + profile_section
+            + memory_section
             + "# Interaction history\n"
             + ("\n".join(entries) or "No prior actions.")
             + "\n"
@@ -266,7 +269,12 @@ CROSS_SESSION_INTRO = (
 def cross_session_instruction(has_current_image=True):
     base = system_prompt() if has_current_image else build_system_prompt(False)
     return base.replace(SYSTEM_INSTRUCTION, CROSS_SESSION_INTRO, 1)
-
+# def cross_session_instruction(has_current_image=True, history_actions=20):
+#     base = system_prompt() if has_current_image else build_system_prompt(False)
+#     intro = CROSS_SESSION_INTRO.replace(
+#         "up to 20 recent actions", f"up to {history_actions} recent actions"
+#     )
+#     return base.replace(SYSTEM_INSTRUCTION, intro, 1)
 
 def teacher_prompt(student_prompt: str, intent_summaries) -> str:
     """Append intent summaries to the teacher prompt."""

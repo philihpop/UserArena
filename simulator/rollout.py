@@ -17,6 +17,8 @@ from .prompts import (
 )
 from .session import load_records, cross_session_visits
 
+from .memory import MemoryState, memory_instruction
+from typing import Optional
 
 @dataclass
 class RolloutHistory:
@@ -25,7 +27,7 @@ class RolloutHistory:
     actions: deque
     images: dict = field(default_factory=dict)
     next_ordinal: int = 1
-
+    memory: Optional[MemoryState] = None
 
 def strip_thinking_prefix(text):
     """Remove a complete leading <think>...</think> block."""
@@ -37,6 +39,18 @@ def strip_thinking_prefix(text):
         return text
     return rest.lstrip()
 
+def strip_code_fence(text):
+    """Remove a ```json ... ``` wrapper around the whole output, if present."""
+    stripped = text.strip()
+    if not stripped.startswith("```"):
+        return text
+    body = stripped[3:]
+    if body.startswith("json"):
+        body = body[4:]
+    body = body.strip()
+    if body.endswith("```"):
+        body = body[:-3]
+    return body.strip()
 
 def rejected_action_feedback(info, current, action):
     valid = info.get("valid", True)
@@ -147,6 +161,7 @@ def rollout_session(
                 history_actions=history_actions,
                 history_images=history_images,
                 system_instruction=instruction,
+                memory_block=state.memory.block() if state.memory else "",
             )
             if capture_dir is not None:
                 _capture(Path(capture_dir), ordinal, prompt, keys, images, current)
@@ -154,7 +169,8 @@ def rollout_session(
             raw_text, input_tokens, output_tokens = generate(
                 prompt, [images[k] for k in keys]
             )
-            text = strip_thinking_prefix(raw_text)
+            # text = strip_thinking_prefix(raw_text)
+            text = strip_code_fence(strip_thinking_prefix(raw_text))
             generations.append(
                 {
                     "index": ordinal,
@@ -196,6 +212,11 @@ def rollout_session(
                 attempt_in_state=attempt,
                 executed=bool(valid),
             )
+            if state.memory is not None and valid:
+                generations[-1].update(
+                    memory_update=state.memory.commit(label, tokenizer),
+                    memory_after=state.memory.snapshot(),
+                )
             if capture_dir is not None:
                 (Path(capture_dir) / f"{ordinal:03d}-output.json").write_text(
                     json.dumps(
@@ -246,6 +267,8 @@ def rollout_session(
             "invalid_consumes_action_step": False,
         },
     )
+    if state.memory is not None:
+        trace["memory_final"] = state.memory.snapshot()
     if error:
         trace["error"] = error
     return trace
@@ -299,12 +322,18 @@ def run_dataset(
     min_cohort=30,
     cohort_schemes=None,
     provenance=None,
+    memory=False,
+    # wm_steps=None, 
+    em_tokens=None, 
+    pm_tokens=None,
 ):
     """Persist each episode immediately, then score the complete population."""
     from evaluation.report import run_rollout_evaluation
     from evaluation.report import write_report
 
     model_label = model_label.strip()
+    # if memory:
+    #     history_actions = history_images = wm_steps
     if max_actions is None:
         max_actions = 42 if cross_session else 31
     if history_actions is None:
@@ -316,9 +345,20 @@ def run_dataset(
         cross_session=cross_session,
         cohort_schemes=cohort_schemes,
     )
+
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
     instruction = cross_session_instruction() if cross_session else None
+    # instruction = (
+    #     cross_session_instruction(history_actions=history_actions)
+    #     if cross_session else None
+    # )
+    if memory:
+        instruction = memory_instruction(
+            instruction or system_prompt(), cross_session=cross_session,
+            history_actions=history_actions, history_images=history_images,
+            em_tokens=em_tokens, pm_tokens=pm_tokens,
+        )
     settings = {
         "model": model_label,
         "cross_session": cross_session,
@@ -329,6 +369,11 @@ def run_dataset(
         "max_try": max_try,
         "retry_feedback": retry_feedback,
         "dataset": audit,
+        "memory": (
+            {"em_tokens_y": em_tokens,
+             "pm_tokens_z": pm_tokens}
+            if memory else None
+        ),
     }
     if provenance:
         settings["inference"] = provenance
@@ -338,10 +383,21 @@ def run_dataset(
     with (destination / "simulated.jsonl").open("x", encoding="utf-8") as output:
         for number, raw in enumerate(load_records(path), 1):
             visits = cross_session_visits(raw) if cross_session else [raw]
+            # state = (
+            #     RolloutHistory(deque(maxlen=history_actions)) if cross_session else None
+            # )
             state = (
-                RolloutHistory(deque(maxlen=history_actions)) if cross_session else None
+                RolloutHistory(
+                    deque(maxlen=history_actions),
+                    memory=(MemoryState(em_tokens=em_tokens, pm_tokens=pm_tokens)
+                            if memory else None),
+                )
+                if cross_session or memory
+                else None
             )
             for visit_index, visit in enumerate(visits):
+                if state is not None and state.memory is not None:
+                    state.memory.visit = visit_index + 1
                 env = ModelSession(
                     visit, image_store=image_store, max_steps=max_actions
                 )
