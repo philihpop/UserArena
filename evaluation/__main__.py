@@ -145,6 +145,9 @@ def build_parser():
     
     run.add_argument("--pm-tokens", type=int, metavar="Z",
                      help="Preference memory token cap (required with --memory)")
+
+    run.add_argument("--memory-parts", choices=("both", "em", "pm"), default="both",
+                     help="Which memories to use: both (default), em only, or pm only")
     
     rollout = commands.add_parser("rollout", help="Score saved rollout traces against logged references")
     replay = commands.add_parser("replay", help="Score saved per-state replay traces")
@@ -180,8 +183,13 @@ def _execute(args, parser):
         if not args.model_label:
             parser.error("model label must not be empty")
     if args.mode == "run":
-        if args.memory and None in (args.em_tokens, args.pm_tokens):
-            parser.error("--memory needs --em-tokens Y and --pm-tokens Z")
+        # if args.memory and None in (args.em_tokens, args.pm_tokens):
+        #     parser.error("--memory needs --em-tokens Y and --pm-tokens Z")
+        if args.memory:
+            if args.memory_parts in ("both", "em") and args.em_tokens is None:
+                parser.error("--memory-parts both/em needs --em-tokens Y")
+            if args.memory_parts in ("both", "pm") and args.pm_tokens is None:
+                parser.error("--memory-parts both/pm needs --pm-tokens Z")
         if args.max_actions is None:
             args.max_actions = 42 if args.cross_session else 31
         if args.history_actions is None:
@@ -263,6 +271,7 @@ def _execute(args, parser):
             memory=args.memory,
             em_tokens=args.em_tokens,
             pm_tokens=args.pm_tokens,
+            memory_parts=args.memory_parts,
         )
         print(
             f"Scored {payload['sim_episodes']} episodes; report.json saved in the output directory"

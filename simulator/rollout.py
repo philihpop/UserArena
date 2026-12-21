@@ -326,6 +326,7 @@ def run_dataset(
     # wm_steps=None, 
     em_tokens=None, 
     pm_tokens=None,
+    memory_parts="both",
 ):
     """Persist each episode immediately, then score the complete population."""
     from evaluation.report import run_rollout_evaluation
@@ -357,7 +358,7 @@ def run_dataset(
         instruction = memory_instruction(
             instruction or system_prompt(), cross_session=cross_session,
             history_actions=history_actions, history_images=history_images,
-            em_tokens=em_tokens, pm_tokens=pm_tokens,
+            em_tokens=em_tokens, pm_tokens=pm_tokens, parts=memory_parts,
         )
     settings = {
         "model": model_label,
@@ -370,8 +371,11 @@ def run_dataset(
         "retry_feedback": retry_feedback,
         "dataset": audit,
         "memory": (
-            {"em_tokens_y": em_tokens,
-             "pm_tokens_z": pm_tokens}
+            {
+             "em_tokens_y": em_tokens,
+             "pm_tokens_z": pm_tokens,
+             "parts": memory_parts,
+             }
             if memory else None
         ),
     }
@@ -389,7 +393,7 @@ def run_dataset(
             state = (
                 RolloutHistory(
                     deque(maxlen=history_actions),
-                    memory=(MemoryState(em_tokens=em_tokens, pm_tokens=pm_tokens)
+                    memory=(MemoryState(em_tokens=em_tokens, pm_tokens=pm_tokens, parts=memory_parts)
                             if memory else None),
                 )
                 if cross_session or memory
