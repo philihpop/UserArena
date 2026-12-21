@@ -26,3 +26,4 @@ htmlcov/
 *.swp
 .local-review/
 private/
+*.sh
