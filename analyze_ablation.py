@@ -1,4 +1,4 @@
-"""Compare vanilla / memory both / EM only / PM only (3 seeds each).
+"""Compare vanilla and memory variants (json v1 vs tags format; both / EM only / PM only), 3 seeds each.
 
 Run inside UserArena/:  python analyze_ablation.py
 """
@@ -11,10 +11,16 @@ import statistics as st
 
 GROUPS = {
     "vanilla": "outputs/vanilla_a100/seed*_job5988537",
-    "both": "outputs/memory_a100/seed*",
-    "em": "outputs/memory_em_a100/seed*",
-    "pm": "outputs/memory_pm_a100/seed*",
+    "both": "outputs/memory_both_json_a100/seed*",
+    "em": "outputs/memory_em_json_a100/seed*",
+    "pm": "outputs/memory_pm_json_a100/seed*",
+    "both_tags": "outputs/memory_both_tags_a100/seed*",
+    "em_tags": "outputs/memory_em_tags_a100/seed*",
+    "pm_tags": "outputs/memory_pm_tags_a100/seed*",
 }
+# jobs that were submitted as "tags" but actually ran the json format: never count them
+BAD_JOBS = ("job5993951", "job5993952", "job5993953")
+PAIRS = [("both_tags", "both"), ("em_tags", "em"), ("pm_tags", "pm")]   # tags vs json, same parts
 METRICS = ["OVA", "DM-JSD", "TE", "PF", "ΔCTR", "ΔACR", "T-JSD"]
 # direction: +1 higher is better, -1 lower is better (ΔCTR/ΔACR are gaps, lower is better)
 BETTER = {"OVA": 1, "DM-JSD": -1, "TE": -1, "PF": 1, "ΔCTR": -1, "ΔACR": -1, "T-JSD": -1}
@@ -22,7 +28,8 @@ BETTER = {"OVA": 1, "DM-JSD": -1, "TE": -1, "PF": 1, "ΔCTR": -1, "ΔACR": -1, "
 
 def runs(pattern):
     # skip empty dirs left by crashed jobs
-    return sorted(d for d in glob.glob(pattern) if os.path.exists(f"{d}/headline.json"))
+    return sorted(d for d in glob.glob(pattern)
+                  if os.path.exists(f"{d}/headline.json") and not d.endswith(BAD_JOBS))
 
 
 def welch(a, b):
@@ -78,28 +85,44 @@ for g, ds in dirs.items():
             if h[m]["value"] is not None:
                 vals[g][m].append(h[m]["value"])
 
-print("\n===== 1. headline (mean ± sd); t = Welch t vs vanilla, (+) better / (-) worse")
-print("%-7s" % "metric" + "".join("%20s" % g for g in dirs))
+print("\n===== 1. headline: mean (Welch t vs vanilla, + better / - worse)")
+print("%-7s" % "metric" + "".join("%19s" % g for g in dirs))
+def tcell(v, base, m):
+    if len(v) < 2 or len(base) < 2:
+        return ""
+    t = welch(v, base)
+    sign = "=" if not abs(t) >= 0.05 else "+" if t * BETTER[m] > 0 else "-"
+    return "%.1f%s" % (t, sign)
 for m in METRICS:
     row = "%-7s" % m
     for g in dirs:
         v = vals[g][m]
-        if len(v) < 2:
-            row += "%20s" % "n/a"
-            continue
-        cell = "%.4f±%.4f" % (st.mean(v), st.stdev(v))
-        row += "%20s" % cell
+        if not v:
+            row += "%19s" % "n/a"
+        elif g == "vanilla":
+            row += "%19s" % ("%.4f" % st.mean(v))
+        else:
+            row += "%19s" % ("%.4f (%s)" % (st.mean(v), tcell(v, vals["vanilla"][m], m)))
     print(row)
-    trow = "%-7s" % ""
-    for g in dirs:
-        v, base = vals[g][m], vals["vanilla"][m]
-        if g == "vanilla" or len(v) < 2 or len(base) < 2:
-            trow += "%20s" % ""
-            continue
-        t = welch(v, base)
-        sign = "=" if not abs(t) >= 0.05 else "+" if t * BETTER[m] > 0 else "-"
-        trow += "%20s" % ("t=%.1f(%s)" % (t, sign))
-    print(trow)
+
+print("\n===== 1b. tags vs json with the same memory parts: mean tags / mean json (Welch t, + = tags better)")
+print("%-7s" % "metric" + "".join("%28s" % f"{a} vs {b}" for a, b in PAIRS))
+for m in METRICS:
+    row = "%-7s" % m
+    for a, b in PAIRS:
+        va, vb = vals[a][m], vals[b][m]
+        cell = "n/a" if not va or not vb else "%.4f / %.4f (%s)" % (st.mean(va), st.mean(vb), tcell(va, vb, m))
+        row += "%28s" % cell
+    print(row)
+
+print("\n===== 1c. invalid outputs per seed (mean over seeds)")
+for g, ds in dirs.items():
+    reasons = collections.Counter()
+    for d in ds:
+        for t in traces(d):
+            for s_ in t["steps"]:
+                reasons[s_.get("reject_reason") or "ok"] += 1
+    print(f"  {g:10s}", {k: round(v / max(len(ds), 1)) for k, v in reasons.most_common()})
 
 # ---- 2. funnel, terminal outcome, repeat carting (mean over seeds)
 print("\n===== 2. funnel sim rates (real in first row), terminal outcome, repeats")
@@ -125,16 +148,16 @@ for g, ds in dirs.items():
         continue
     if not real_printed:
         real = {k[6:]: round(st.mean(v), 3) for k, v in rates.items() if k.startswith("_real_")}
-        print(f"  {'real':8s} rates={real}  terminal={ {k: round(v, 3) for k, v in real_term.items()} }")
+        print(f"  {'real':10s} rates={real}  terminal={ {k: round(v, 3) for k, v in real_term.items()} }")
         real_printed = True
     sim = {k: round(st.mean(v), 3) for k, v in rates.items() if not k.startswith("_real_")}
     tm = {k: round(st.mean(v), 3) for k, v in term.items()}
-    print(f"  {g:8s} rates={sim}  terminal={tm}")
-    print(f"  {'':8s} >1 cart per item visit={st.mean(rep_c):.0%}  >1 buy={st.mean(rep_b):.0%}")
+    print(f"  {g:10s} rates={sim}  terminal={tm}")
+    print(f"  {'':10s} >1 cart per item visit={st.mean(rep_c):.0%}  >1 buy={st.mean(rep_b):.0%}")
 
 # ---- 3. memory updates + example memories
 print("\n===== 3. memory updates (summed over seeds) and examples from seed42")
-for g in ("both", "em", "pm"):
+for g in ("both", "em", "pm", "both_tags", "em_tags", "pm_tags"):
     upd = collections.Counter()
     for d in dirs[g]:
         for t in traces(d):
@@ -148,7 +171,7 @@ for g in ("both", "em", "pm"):
                 break
             mem = t.get("memory_final") or {}
             print(f"    --- {t['session_id'][:16]}")
-            if g in ("both", "em"):
+            if not g.startswith("pm"):
                 print(f"    EM: {mem.get('episodic_memory')}")
-            if g in ("both", "pm"):
+            if not g.startswith("em"):
                 print(f"    PM: {mem.get('preference_memory')}")

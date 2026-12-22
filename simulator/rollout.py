@@ -17,7 +17,7 @@ from .prompts import (
 )
 from .session import load_records, cross_session_visits
 
-from .memory import MemoryState, memory_instruction
+from .memory import MemoryState, memory_instruction, split_memory
 from typing import Optional
 
 @dataclass
@@ -170,7 +170,12 @@ def rollout_session(
                 prompt, [images[k] for k in keys]
             )
             # text = strip_thinking_prefix(raw_text)
-            text = strip_code_fence(strip_thinking_prefix(raw_text))
+            # text = strip_code_fence(strip_thinking_prefix(raw_text))
+            text = strip_thinking_prefix(raw_text)
+            memory_fields = None
+            if state.memory is not None and state.memory.memory_format == "tags":
+                text, memory_fields = split_memory(text)
+            text = strip_code_fence(text)
             generations.append(
                 {
                     "index": ordinal,
@@ -180,6 +185,8 @@ def rollout_session(
                     "context": context_audit,
                 }
             )
+            if memory_fields is not None:
+                generations[-1]["memory_fields"] = memory_fields
             env.set_step_usage(
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
@@ -214,7 +221,10 @@ def rollout_session(
             )
             if state.memory is not None and valid:
                 generations[-1].update(
-                    memory_update=state.memory.commit(label, tokenizer),
+                    # memory_update=state.memory.commit(label, tokenizer),
+                    memory_update=state.memory.commit(
+                        label if memory_fields is None else memory_fields, tokenizer
+                    ),
                     memory_after=state.memory.snapshot(),
                 )
             if capture_dir is not None:
@@ -327,6 +337,7 @@ def run_dataset(
     em_tokens=None, 
     pm_tokens=None,
     memory_parts="both",
+    memory_format="json",
 ):
     """Persist each episode immediately, then score the complete population."""
     from evaluation.report import run_rollout_evaluation
@@ -359,6 +370,7 @@ def run_dataset(
             instruction or system_prompt(), cross_session=cross_session,
             history_actions=history_actions, history_images=history_images,
             em_tokens=em_tokens, pm_tokens=pm_tokens, parts=memory_parts,
+            memory_format=memory_format,
         )
     settings = {
         "model": model_label,
@@ -375,6 +387,7 @@ def run_dataset(
              "em_tokens_y": em_tokens,
              "pm_tokens_z": pm_tokens,
              "parts": memory_parts,
+             "format": memory_format,
              }
             if memory else None
         ),
@@ -393,7 +406,9 @@ def run_dataset(
             state = (
                 RolloutHistory(
                     deque(maxlen=history_actions),
-                    memory=(MemoryState(em_tokens=em_tokens, pm_tokens=pm_tokens, parts=memory_parts)
+                    # memory=(MemoryState(em_tokens=em_tokens, pm_tokens=pm_tokens, parts=memory_parts)
+                    memory=(MemoryState(em_tokens=em_tokens, pm_tokens=pm_tokens,
+                                        parts=memory_parts, memory_format=memory_format)
                             if memory else None),
                 )
                 if cross_session or memory

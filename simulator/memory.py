@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import Tuple
 
 from .prompts import OUTPUT_FORMAT_BLOCK, count_tokens
-
+import re
 
 # ---------------------------------------------------------------------------
 # Part 1. Prompt text: memory rules and the new response format
@@ -59,6 +59,7 @@ from .prompts import OUTPUT_FORMAT_BLOCK, count_tokens
 
 MEMORY_PARTS = ("both", "em", "pm")
 
+MEMORY_FORMATS = ("json", "tags")   # json: memory inside the action JSON (v2); tags: memory in tags after it(v3)
 WM_RULE = "- Working memory: the interaction history, which keeps your {x} most recent steps with their page states, rationales and actions; the latest {x_img} of them also include their screenshots."
 EM_RULE = "- Episodic memory records facts about what happened: items you opened, compared, added to cart or bought, items you rejected and why, and other important decisions. It does not record preferences. Keep it within {y} tokens: rewrite it as a whole, keep the facts most useful for later decisions, and drop stale details."
 PM_RULE = "- Preference memory records stable, reusable preferences: liked and disliked attributes, comparison criteria, price range and purchase intent. Update it only when there is clear evidence, such as add-to-cart, buy, or in-depth browsing of a product page. Keep it within {z} tokens."
@@ -80,7 +81,7 @@ def enabled_parts(parts: str) -> tuple:
 
 def memory_instruction(base_instruction: str, *, cross_session: bool,
                        history_actions, history_images, em_tokens, pm_tokens,
-                       parts: str = "both") -> str:
+                       parts: str = "both", memory_format: str = "json") -> str:
     """Turn UserArena's system prompt into the memory version.
 
     The original response-format block is replaced by the memory rules plus
@@ -89,6 +90,8 @@ def memory_instruction(base_instruction: str, *, cross_session: bool,
     """
     if OUTPUT_FORMAT_BLOCK not in base_instruction:
         raise ValueError("Base system prompt has no recognised response-format block")
+    if memory_format not in MEMORY_FORMATS:
+        raise ValueError(f"memory format must be one of {MEMORY_FORMATS}")
     enabled = enabled_parts(parts)
     both = len(enabled) == 2
 
@@ -108,6 +111,11 @@ def memory_instruction(base_instruction: str, *, cross_session: bool,
               else "episodic memory" if enabled == ("em",) else "preference memory")
     rules.append(RULES_FOOTER.format(target=target))
 
+    if memory_format == "tags":
+        output_format = tags_output_format(enabled)
+        return base_instruction.replace(
+            OUTPUT_FORMAT_BLOCK, "\n".join(rules) + "\n\n" + output_format, 1
+        )
     fields = [
         '  "rationale": "<one-sentence first-person rationale>"',
         '  "action": { "type": "<action type>", ... }',
@@ -127,6 +135,97 @@ def memory_instruction(base_instruction: str, *, cross_session: bool,
     return base_instruction.replace(
         OUTPUT_FORMAT_BLOCK, "\n".join(rules) + "\n\n" + output_format, 1
     )
+def tags_output_format(enabled) -> str:
+    """Response format for memory_format="tags": the JSON holds only the action."""
+    tags = []
+    for part in enabled:
+        key, name = FIELDS[part]
+        tags.append(f"<{key}>full updated {name} memory, or null to keep it unchanged</{key}>")
+    return "\n".join([
+        "# Response format",
+        "First return one JSON object containing a concise first-person rationale followed by one structured action:",
+        "{",
+        '  "rationale": "<one-sentence first-person rationale>",',
+        '  "action": { "type": "<action type>", ... }',
+        "}",
+        "The action must match one executable candidate. Do not put memory inside the JSON object.",
+        "Then, after the JSON object, write your {} after this step as plain text inside {}:".format(
+            "memories" if len(enabled) == 2 else "memory",
+            "these tags" if len(enabled) == 2 else "this tag",
+        ),
+        *tags,
+        "Output nothing else.",
+    ])
+
+
+# ---------------------------------------------------------------------------
+# Part 1b. Reading memory tags out of the model output (memory_format="tags")
+# ---------------------------------------------------------------------------
+
+# MEMORY_TAGS = ("episodic_memory", "preference_memory")
+# UNCHANGED_WORDS = {"", "null", "none"}   # written inside a tag, these mean "keep it unchanged"
+
+
+# def split_memory(text: str):
+#     """Return (text without memory tags, {tag: content or None}).
+
+#     A tag that is missing is left out of the dict (memory unchanged).
+#     Content that is empty, "null" or "None" becomes None (memory unchanged).
+#     A tag without its closing tag runs to the next memory tag or the end.
+#     """
+#     fields = {}
+#     for key in MEMORY_TAGS:
+#         pattern = re.compile(
+#             rf"<{key}>(.*?)(?:</{key}>|(?=<(?:{'|'.join(MEMORY_TAGS)})>)|\Z)", re.S
+#         )
+#         match = pattern.search(text)
+#         if match is None:
+#             continue
+#         content = match.group(1).strip()
+#         fields[key] = None if content.lower() in UNCHANGED_WORDS else content
+#         text = text[:match.start()] + text[match.end():]
+#     for key in MEMORY_TAGS:   # stray closing tags
+#         text = text.replace(f"</{key}>", "")
+#     return text.strip(), fields
+
+MEMORY_TAGS = ("episodic_memory", "preference_memory")
+UNCHANGED_WORDS = {"", "null", "none", "empty"}   # written inside a tag, these mean "keep it unchanged"
+TAG_RE = re.compile(r"<\s*(/?)\s*([A-Za-z_ ]+?)\s*>")
+
+
+def _memory_key(name: str):
+    """Map tag-name variants to a memory: <episode_memory>, <Preference_memory>, <PreferenceMemory> ..."""
+    name = name.lower().replace("_", "").replace(" ", "")
+    if name.startswith("episod"):
+        return "episodic_memory"
+    if name.startswith("preference"):
+        return "preference_memory"
+    return None
+
+
+def split_memory(text: str):
+    """Return (text without memory tags, {memory: content or None}).
+
+    Tag names are matched loosely (case, underscores, episode/episodic), and the
+    closing tag may differ from the opening one. Content runs to the next memory
+    tag or the end. If a memory appears twice, the last one wins.
+    A missing memory is left out of the dict (unchanged); content that is
+    empty, "null", "None" or "Empty" becomes None (unchanged).
+    """
+    tokens = [(m, _memory_key(m.group(2)), bool(m.group(1))) for m in TAG_RE.finditer(text)]
+    tokens = [t for t in tokens if t[1] is not None]
+    fields, spans = {}, []
+    for i, (match, key, closing) in enumerate(tokens):
+        if closing:
+            spans.append((match.start(), match.end()))
+            continue
+        end = tokens[i + 1][0].start() if i + 1 < len(tokens) else len(text)
+        content = text[match.end():end].strip()
+        fields[key] = None if content.lower().rstrip(".") in UNCHANGED_WORDS else content
+        spans.append((match.start(), end))
+    for start, end in sorted(spans, reverse=True):
+        text = text[:start] + text[end:]
+    return text.strip(), fields
 # ---------------------------------------------------------------------------
 # Part 2. Enforcing the token limit
 # ---------------------------------------------------------------------------
@@ -173,6 +272,7 @@ class MemoryState:
     em_tokens: int          # y
     pm_tokens: int          # z
     parts: str = "both"     # "both", "em" or "pm"
+    memory_format: str = "json"   # "json" (v2) or "tags"
     episodic: str = ""
     preference: str = ""
     visit: int = 1          # recorded in traces only; not shown to the model
@@ -213,7 +313,7 @@ class MemoryState:
         }
         for part in enabled_parts(self.parts):
             key, attribute, budget, counter = settings[part]
-            
+
             value = label.get(key) if isinstance(label, dict) else None
             if value is None:
                 report[key] = "unchanged"

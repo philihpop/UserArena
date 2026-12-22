@@ -148,6 +148,10 @@ def build_parser():
 
     run.add_argument("--memory-parts", choices=("both", "em", "pm"), default="both",
                      help="Which memories to use: both (default), em only, or pm only")
+
+    run.add_argument("--memory-format", choices=("json", "tags"), default="json",
+                     help="json: memory inside the action JSON (v2, default); "
+                          "tags: memory in tags after the JSON")
     
     rollout = commands.add_parser("rollout", help="Score saved rollout traces against logged references")
     replay = commands.add_parser("replay", help="Score saved per-state replay traces")
@@ -272,6 +276,7 @@ def _execute(args, parser):
             em_tokens=args.em_tokens,
             pm_tokens=args.pm_tokens,
             memory_parts=args.memory_parts,
+            memory_format=args.memory_format,
         )
         print(
             f"Scored {payload['sim_episodes']} episodes; report.json saved in the output directory"
